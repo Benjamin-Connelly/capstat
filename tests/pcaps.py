@@ -234,3 +234,16 @@ class RtpStream:
                     self.packet(t + 0.0001, seq0 + i, ts, payload_fn(i))
             t += ptime + gap_after.get(i, 0.0)
         return self
+
+
+def dtmf_event(stream, t, seq, ts, *, event=5, packets=6, end_repeats=3, ptime=0.02):
+    """One RFC 4733 telephone-event on `stream` (its `pt` must be the event
+    type). The event keeps its start timestamp throughout; the end packet is
+    sent `end_repeats` times with one sequence number, as RFC 4733 §2.5.1.4
+    requires. Returns the next free sequence number."""
+    for i in range(packets):
+        end = i == packets - 1
+        payload = struct.pack("!BBH", event, (0x80 if end else 0) | 10, 160 * (i + 1))
+        for _ in range(end_repeats if end else 1):
+            stream.packet(t + i * ptime, seq + i, ts, payload)
+    return seq + packets

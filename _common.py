@@ -179,28 +179,42 @@ def verdict_class(verdict: str) -> str:
     return "UNSURE" if all(h in UNSURE_TAGS for h in heads) else "PROBLEM"
 
 
-def print_footer(summary: dict[str, int], noun: str, header: str) -> None:
+def print_footer(summary: dict[str, int], noun: str, header: str,
+                 investigate: tuple[str, tuple[str, ...]] | None = None,
+                 quiet: tuple[str, ...] = ()) -> None:
     """Footer derived from the per-row verdicts (`summary` maps each printed
     verdict string to how many rows printed it). It never says GOOD for a
     row that carried an UNKNOWN or AUDIO-UNCHECKED tag, and never says GOOD
     at all when the run lost data (see `note_incomplete`): it says INCOMPLETE
-    and lists what was lost."""
+    and lists what was lost. With `investigate` = (label, tag prefixes) the
+    headline also splits the rows with findings into those carrying such a
+    tag and those whose only findings are `quiet` tags."""
     cls = {"GOOD": 0, "PROBLEM": 0, "UNSURE": 0}
+    n_inv = n_quiet = 0
     tags: dict[str, int] = {}
     for verdict, n in summary.items():
         cls[verdict_class(verdict)] += n
+        heads = [t.split("(")[0] for t in split_tags(verdict)]
+        if investigate and verdict_class(verdict) == "PROBLEM":
+            if any(h.startswith(investigate[1]) for h in heads):
+                n_inv += n
+            elif all(h in quiet or h in UNSURE_TAGS for h in heads):
+                n_quiet += n
         for t in split_tags(verdict):
             head = t.split("(")[0]
             tags[head] = tags.get(head, 0) + n
     total = sum(cls.values())
+    found = f"{cls['PROBLEM']} with findings"
+    if investigate and cls["PROBLEM"]:
+        found += f" ({n_inv} with {investigate[0]} findings, {n_quiet} {'/'.join(quiet)} only)"
     print(header)
     if INCOMPLETE:
         print(f"=== INCOMPLETE run, {total} {noun}(s): {cls['GOOD']} with no problem in the "
-              f"data read, {cls['PROBLEM']} with problems, {cls['UNSURE']} can't tell ===")
+              f"data read, {found}, {cls['UNSURE']} can't tell ===")
         for msg in INCOMPLETE:
             print(f"  INCOMPLETE: {msg}")
     else:
-        print(f"=== {total} {noun}(s): {cls['GOOD']} GOOD, {cls['PROBLEM']} with problems, "
+        print(f"=== {total} {noun}(s): {cls['GOOD']} GOOD, {found}, "
               f"{cls['UNSURE']} can't tell (UNKNOWN or AUDIO-UNCHECKED only) ===")
     for tag, n in sorted(tags.items(), key=lambda kv: (-kv[1], kv[0])):
         if tag == "GOOD" and INCOMPLETE:

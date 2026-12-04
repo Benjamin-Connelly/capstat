@@ -187,7 +187,7 @@ def test_sox_convert_failure_is_unchecked_and_leaves_no_audio(tmp_path):
 def test_good_audio_with_fake_sox_is_good(tmp_path):
     res = voip(tmp_path, _call(tmp_path), sox=True)
     assert only_verdict(res) == "GOOD", res.stdout + res.stderr
-    assert "1 GOOD, 0 with problems, 0 can't tell" in footer(res)
+    assert "1 GOOD, 0 with findings, 0 can't tell" in footer(res)
 
 
 def test_calls_sharing_a_phone_port_get_their_own_wavs(tmp_path):
@@ -222,7 +222,7 @@ def test_dir_mode_leaves_preexisting_outdir_children_alone(tmp_path):
 def test_footer_never_claims_good_over_unchecked(tmp_path):
     res = voip(tmp_path, _call(tmp_path))  # no sox -> AUDIO-UNCHECKED
     assert "AUDIO-UNCHECKED(no-sox)" in only_verdict(res)
-    assert "0 GOOD, 0 with problems, 1 can't tell" in footer(res)
+    assert "0 GOOD, 0 with findings, 1 can't tell" in footer(res)
 
 
 def test_rtp_timestamp_wrap_is_not_jitter(tmp_path):
@@ -508,7 +508,7 @@ def test_sequence_analysis_is_forced_on(tmp_path):
 def test_tcp_footer_counts_good_rows(tmp_path):
     res = tcp_cli(tmp_path, write_pcap(tmp_path / "c.pcap", _clean_flow()))
     assert res.returncode == 0
-    assert "1 GOOD, 0 with problems, 0 can't tell" in footer(res)
+    assert "1 GOOD, 0 with findings, 0 can't tell" in footer(res)
 
 
 def test_tcp_cli_missing_tshark_exits_nonzero(tmp_path):

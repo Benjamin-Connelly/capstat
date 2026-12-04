@@ -18,7 +18,9 @@ Diagnoses are emitted per querying client (DNS "source"):
                             TCP retry for the same name (answer effectively
                             lost): no TCP query for the same question to the
                             same server within 10 s of the truncated reply.
-  RETRIES(N)                N repeat attempts of transactions (first try lost)
+  RETRIES(N)                N repeat attempts of transactions (first try lost);
+                            shown for any query answered only after a retry,
+                            else from --no-response-min repeats
   UNMATCHED-REPLIES(N)      N replies matching no query (wrong server or port,
                             spoofing, or the query predates the capture)
   FORMERR(N) / REFUSED(N)   N replies with that rcode
@@ -36,7 +38,8 @@ transport, transaction id and the full question (name, type, class). A reply
 that matches no query is counted as UNMATCHED-REPLIES; a questionless error
 reply (FORMERR) is matched on the server, ID and ports. Repeat attempts of a
 transaction are RETRIES, not NO-RESPONSE. Response latency uses tshark's own
-`dns.time`.
+`dns.time`, except that a transaction answered after a retry is timed from its
+first attempt: that wait is what the user saw.
 
 Usage:
   ./dns-triage.py capture.pcap
@@ -118,6 +121,7 @@ class Txn:
     paths: set = field(default_factory=set)
     attempts: int = 0
     answered: bool = False
+    t_first: float | None = None  # time of the first attempt
     t_last: float | None = None   # time of the latest attempt
 
 
@@ -136,6 +140,7 @@ class Client:
     slow_max_ms: float = 0.0
     unanswered: int = 0          # transactions with no reply (set by finish())
     retries: int = 0             # repeat attempts of a transaction
+    answered_after_retry: int = 0  # transactions answered only after a retry
     unmatched_replies: int = 0   # replies matching no query from this client
     incomplete: int = 0          # DNS messages tshark_fields set aside
     # (server, question) -> transactions, latest last
@@ -155,6 +160,7 @@ class Client:
         all_txns = [t for ts in self.txns.values() for t in ts]
         self.unanswered = sum(1 for t in all_txns if not t.answered)
         self.retries = sum(t.attempts - 1 for t in all_txns if t.attempts > 1)
+        self.answered_after_retry = sum(1 for t in all_txns if t.answered and t.attempts > 1)
 
 
 def _ttl_has_zero(ttl_field: str) -> bool:
@@ -194,6 +200,8 @@ def _query(c: Client, row: list[str], t: float | None) -> None:
         txn = Txn(paths={path})
         txns.append(txn)
     txn.attempts += 1
+    if txn.t_first is None:
+        txn.t_first = t
     txn.t_last = t
     if proto == "tcp" and t is not None:
         # The fallback for a truncated reply: same server, same full
@@ -256,6 +264,9 @@ def _response(c: Client, row: list[str], t: float | None) -> None:
         dns_ms = None
     if dns_ms is None and t is not None and txn.t_last is not None:
         dns_ms = (t - txn.t_last) * 1000.0     # tshark left dns.time empty
+    if txn.attempts > 1 and t is not None and txn.t_first is not None:
+        # Answered after a retry: the wait runs from the first attempt.
+        dns_ms = max(dns_ms or 0.0, (t - txn.t_first) * 1000.0)
     if dns_ms is not None and dns_ms > 0:
         c.slow_max_ms = max(c.slow_max_ms, dns_ms)
         c.slow_count += 1
@@ -368,7 +379,7 @@ def diagnose(c: Client, cfg: Thresholds) -> list[str]:
     nr = c.no_response
     if nr >= cfg.no_response_min:
         issues.append(f"NO-RESPONSE({nr})")
-    if c.retries >= cfg.no_response_min:
+    if c.retries >= cfg.no_response_min or c.answered_after_retry:
         issues.append(f"RETRIES({c.retries})")
     if c.unmatched_replies:
         issues.append(f"UNMATCHED-REPLIES({c.unmatched_replies})")

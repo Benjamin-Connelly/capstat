@@ -22,15 +22,19 @@ that starts with `UNKNOWN(` or is `AUDIO-UNCHECKED(` means the tool could not
 tell, not that something is wrong. The footer is computed from the rows:
 
 ```
-=== 3 call(s): 1 GOOD, 1 with problems, 1 can't tell (UNKNOWN or AUDIO-UNCHECKED only) ===
+=== 4 call(s): 1 GOOD, 2 with findings (1 with GAP or LOSS findings, 1 PAUSE only), 1 can't tell (UNKNOWN or AUDIO-UNCHECKED only) ===
 ```
+
+The VoIP headline splits the calls with findings: those with a `GAP`,
+`GAP?`, `PACKET-LOSS` or `LOSS-BURST` tag need investigating; those whose
+only finding is a `PAUSE` are sender silence to judge.
 
 A row is only counted GOOD when every check ran and passed. When the run lost
 data the row can't be tied to (a capture cut mid-packet, packets no tool could
 parse), the footer drops the word GOOD and lists each loss on stdout:
 
 ```
-=== INCOMPLETE run, 1 flow(s): 1 with no problem in the data read, 0 with problems, 0 can't tell ===
+=== INCOMPLETE run, 1 flow(s): 1 with no problem in the data read, 0 with findings, 0 can't tell ===
   INCOMPLETE: cut.pcap: capture is cut short (truncated last packet); only the packets before the cut are analysed
 ```
 
@@ -50,10 +54,36 @@ Ingests one or more pcaps and emits per-call diagnoses:
 - `DEAD-CALL` — both directions silent
 - `EARLY-MEDIA-STUCK` — ringback/announcement only, never bridged to media
 - `PACKET-LOSS(X%)` — RTP sequence gaps > 1 % on any SSRC of the call
+- `LOSS-BURST(Xms)` — one run of consecutive missing sequence numbers on any
+  SSRC missed 200 ms of audio or more: an audible dropout, even when the
+  call's overall loss is under 1 % (a 4 s burst in a 7-minute call is
+  0.95 %). The audio a run missed is its missing packets times the packet
+  time where it happened: the RTP timestamp step between the two packets
+  right after the run, else the two right before it, else the stream's most
+  common step, over the clock rate. At a packet-time switch the timestamps
+  across the run pick whichever of the two fits. That step is never the
+  measure, so
+  silence before a new talkspurt or a packet-time change (30 ms to 20 ms)
+  doesn't shorten or lengthen it. The `brst` column shows the largest burst
+  on every row, flagged or not
+- `LOSS-BURST?(Xms)` — the same with no known clock rate: the run is measured
+  from arrival times instead, so treat the figure as an estimate
 - `HIGH-JITTER(mean=…,max=…)` — RFC 3550 interarrival jitter, mean > 20 ms
-- `GAP(Xms)` — the largest single stall in transit time > 500 ms. A sender
-  pause (silence suppression, hold), where the RTP timestamp advances with
-  the clock, is not a gap
+- capstat reports every silence of 500 ms or more between two consecutive
+  packets arriving in one direction. It does not decide whether a silence
+  was allowed; it says what kind it looks like, and a human judges it:
+  - `GAP(Xms)` — the RTP timestamp did not move with the wall clock across
+    the silence, or packets were lost across it. A timestamp the sender
+    re-anchored (stepped back, or more than 3 s ahead of arrival) resets
+    jitter tracking but never hides a gap; nor does a source restart
+  - `PAUSE(Xms)` — the sequence advanced by one and the timestamp moved
+    forward with the wall clock: the sender went quiet (silence
+    suppression, a starved or stalled sender). Not GOOD: a finding to judge
+  - `PAUSE(Xms,unexpected)` — the same, where the call's SDP offers no
+    silence suppression (no `CN` payload, no `a=silenceSupp:on` and no Opus
+    `usedtx=1` in `a=fmtp`), so the
+    sender should not have gone quiet
+  - `GAP?(Xms)` — no known clock rate, so a gap can't be told from a pause
 - `UNKNOWN(jitter:clock-rate)` — a dynamic payload type with no SDP `a=rtpmap`
   in the capture, so jitter can't be computed
 - `ROBOTIC-RISK` — jitter + loss combination that triggers PLC concealment
@@ -68,6 +98,11 @@ Ingests one or more pcaps and emits per-call diagnoses:
   `no-in-match` / `no-out-match` (that direction's SSRC is not in the other
   capture, e.g. an SBC rewrote it), `no-…-overlap` (fewer than 20 shared
   packets), `negative-transit` (clocks drifted)
+- `UNKNOWN(stun-turn-port)` — the media runs on a STUN/TURN port (3478 or
+  5349) and STUN packets share its 5-tuple: WebRTC media multiplexed with
+  STUN, or relayed through TURN, which may not be a SIP call. The other tags
+  describe that flow only. Plain SIP-negotiated RTP on those ports, with no
+  STUN, is analysed as any other call
 - `NO-AUDIO` — neither direction carried RTP for the call
 - `IMBALANCE(X%)` — one direction sent at least 25 % fewer packets than the other
 - `AUDIO-UNCHECKED(reason)` — the audio was not analysed, so the silence-based
@@ -97,6 +132,9 @@ there, and `SHORT-CALL` can only fire with `--min-packets 250` or lower: use
   sequence numbers, duplicates counted apart from loss, a jump of more than
   3000 treated as a source restart, and RFC 3550 jitter with wrap-safe 32-bit
   timestamps and the payload type's clock rate (static table, or SDP).
+  Only packets timed by the stream's main clock enter jitter: RFC 4733
+  telephone-events (DTMF) and payload types with another or no known clock
+  rate are left out, though they still count for loss.
 - IPv4 and IPv6. Tunnelled RTP (IP-in-IP, GRE) is read by its inner header,
   and audio is extracted from the same inner endpoints and SSRCs the packet
   metrics use, so a tunnel whose outer addresses match a native call never
@@ -111,7 +149,8 @@ there, and `SHORT-CALL` can only fire with `--min-packets 250` or lower: use
   stream counts and a call that uses one SSRC both ways still pairs correctly.
   Each SSRC needs real overlap of its own (20 shared packets, or half of a
   shorter stream); otherwise the row says `UNKNOWN(gw:<side>-ssrc-no-overlap:N)`.
-- Thresholds (1 % loss, 20 ms mean jitter, 500 ms gap, -40 dB, 5 s) are
+- Thresholds (1 % loss, 200 ms loss burst, 20 ms mean jitter, 500 ms gap,
+  -40 dB, 5 s) are
   rules of thumb, not standards.
 - `GW-LATENCY` is offset-cancelled, so the two captures need not share a clock,
   but it assumes the gateway delay is about the same both ways and the clocks
@@ -197,7 +236,9 @@ emits per-client diagnoses:
 - `TRUNCATED-NO-RETRY(N)` — TC=1 UDP responses with no TCP query for the same
   question to the same server within 10 s
 - `RETRIES(N)` — repeat attempts of a transaction that was then answered or not
-  (a lost first try); `NO-RESPONSE` counts transactions, not attempts
+  (a lost first try); shown for any query answered only after a retry, else
+  from `--no-response-min` repeats. `NO-RESPONSE` counts transactions, not
+  attempts
 - `UNMATCHED-REPLIES(N)` — replies that match no query (another resolver or
   port, spoofing, or a query from before the capture)
 - `FORMERR(N)` / `REFUSED(N)` — replies with that rcode; a FORMERR with no
@@ -213,7 +254,8 @@ a retry, so a reply on a new connection never erases an earlier unanswered
 query. Several messages in one TCP segment are split and
 each counted; tunnelled queries are read by their inner header. Response
 latency uses tshark's own `dns.time`, or the time since the matching query when
-tshark leaves it empty. Clients under `--min-queries`
+tshark leaves it empty; a query answered only after a retry is timed from its
+first attempt, the wait the user saw. Clients under `--min-queries`
 (default 5) are skipped and counted in the summary. Thresholds are tunable
 (`--slow-ms`, `--nxdomain-pct`, `--no-response-min`, …).
 
@@ -284,7 +326,7 @@ eventual end-state; it is not built ahead of need.
 
 ## Known limits (beta)
 
-v0.1.0-beta.1 is for interactive spot checks. A GOOD row means the packets
+v0.1.0-beta.2 is for interactive spot checks. A GOOD row means the packets
 read showed no problem, not a standalone verdict on the call or flow.
 
 - **Read stderr too.** Packets set aside (unreadable fields, tunnelled TCP)
@@ -295,9 +337,14 @@ read showed no problem, not a standalone verdict on the call or flow.
   only the final ACK is checked.
 - tcp-triage: tunnelled TCP that is discarded shows only on stderr and does
   not mark the run INCOMPLETE.
-- voip-triage: audio classification has only run against a stub `sox` in the
-  test suite; the WAV conversion and silence thresholds are untested against
-  real calls.
+- voip-triage: the silence thresholds for LOW-VOLUME and DEAD-CALL are rules
+  of thumb, checked against public sample calls only.
+- voip-triage: a loss burst that spans a mid-call packet-time change (for
+  example 20 ms to 30 ms) can be measured up to one packet short, so a burst
+  right at 200 ms may read just under the LOSS-BURST threshold.
+- voip-triage: a stall after which the sender re-anchors its RTP timestamp
+  forward by the stall length is labelled PAUSE rather than GAP. It is still
+  reported, never GOOD.
 - Tested with TShark 4.2.2 only.
 
 ## Status

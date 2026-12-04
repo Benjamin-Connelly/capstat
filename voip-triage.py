@@ -7,8 +7,22 @@ Diagnoses (each call gets zero or more):
   DEAD-CALL          both directions silent
   EARLY-MEDIA-STUCK  ringback/announcement only, never bridged to media
   PACKET-LOSS(X%)    RTP sequence gaps > 1% (network-side choppy/missing audio)
+  LOSS-BURST(Xms)    one run of consecutive lost packets >= 200ms of audio, an
+                     audible dropout however low the call's overall loss,
+                     measured from the RTP timestamps either side of the run
+  LOSS-BURST?(Xms)   the same with no known clock rate, from arrival times
   HIGH-JITTER(...)   RFC 3550 interarrival jitter, mean > 20ms
-  GAP(Xms)           a single transit-time stall > 500ms (a sender pause is not)
+  GAP(Xms)           >= 500ms with no packet arriving in a direction while the
+                     RTP timestamp did not move with the clock, or with packets
+                     lost across it (a timestamp reset never hides one)
+  PAUSE(Xms)         >= 500ms with no packet, the sequence +1 and the timestamp
+                     moving with the clock: the sender went quiet (silence
+                     suppression, a starved sender). Not GOOD: a human judges
+                     it. PAUSE(Xms,unexpected) when the SDP offers no silence
+                     suppression (no CN payload, no a=silenceSupp:on, no
+                     usedtx=1 in a=fmtp)
+  GAP?(Xms)          >= 500ms with no packet and no known clock rate, so a
+                     gap can't be told from a pause
   ROBOTIC-RISK       jitter + loss combination that triggers PLC concealment
                      (this is what "robotic voice" sounds like)
   LOW-VOLUME(side)   speech detected but RMS < -40 dB on a direction
@@ -28,7 +42,10 @@ Diagnoses (each call gets zero or more):
   UNKNOWN(reason)    a metric could not be computed: jitter:clock-rate (dynamic
                      payload type with no SDP for its own address and port),
                      gw:<why> (LAN/WAN not matched, or an SSRC with too little
-                     overlap between the captures)
+                     overlap between the captures), stun-turn-port (STUN
+                     and media on one 5-tuple at port 3478 or 5349: WebRTC
+                     or TURN-relayed, maybe not a SIP call; the other tags
+                     describe the flow only)
 
 Inputs: one or more pcaps. If two are given (e.g. LAN + WAN capture of the
 same flows), cross-pcap diagnostics activate, joining packets on SSRC,
@@ -62,6 +79,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+from statistics import median
 
 from _common import (
     TsharkError,
@@ -177,8 +195,32 @@ RTP_OPTS = ["-o", "rtp.heuristic_rtp:TRUE"]
 RTP_MULTI = frozenset({"ip.src", "ip.dst", "ipv6.src", "ipv6.dst"})
 # Payload types that carry no audio of their own: comfort noise and DTMF.
 NON_AUDIO = {"CN", "TELEPHONE-EVENT"}
+# IANA STUN/TURN ports (RFC 8489, RFC 8656). Media here is WebRTC multiplexed
+# with STUN (RFC 7983) or relayed through TURN, not a SIP-negotiated call.
+STUN_TURN_PORTS = {3478, 5349}
 SEQ_JUMP = 3000      # a sequence jump beyond this is a source restart, not loss
+# An RTP timestamp that runs this far ahead of the arrival clock between two
+# consecutive packets was re-anchored by the sender (B2BUA, SBC, transfer),
+# as is one that steps backwards while the sequence advances.
+TS_LEAP_MS = 3000.0
+# One run of lost packets this long is an audible dropout however low the
+# call's overall loss rate: packet loss concealment covers tens of ms, not a
+# fifth of a second. A rule of thumb, not a standard.
+LOSS_BURST_MS = 200.0
+# Every arrival gap this long is reported, as GAP, PAUSE or GAP?.
+GAP_MS = 500.0
+# Thresholds compare with this much slack, so a value that prints as the
+# threshold (an exact 200 ms burst summed from float times) still flags.
+EPS_MS = 0.01
+# The footer headline counts calls needing investigation (a GAP or a loss)
+# apart from calls whose only finding is sender silence (PAUSE).
+FOOTER_SPLIT = {"investigate": ("GAP or LOSS", ("GAP", "LOSS-BURST", "PACKET-LOSS")),
+                "quiet": ("PAUSE",)}
 MIN_OVERLAP = 20     # packets two captures must share to judge a gateway leg
+
+
+# Opus discontinuous transmission offered in a=fmtp (RFC 7587 section 6.1).
+USEDTX = re.compile(r"(?:^|[;\s])usedtx\s*=\s*1(?![^;\s])", re.I)
 
 
 def _norm_ip(ip):
@@ -193,13 +235,31 @@ def parse_sdp_media(text):
     section of every SDP body in `text`. The address is the section's own c=
     line, else the session-level c=. A section with no address, port 0 or a
     hostname instead of an IP literal is left out."""
+    return [sec[:3] for sec in _sdp_sections(text)]
+
+
+def sdp_silence_supp(text):
+    """{(address, port): offers silence suppression} for the SDP in `text`:
+    True when a section lists CN (static type 13 or an rtpmap named CN), says
+    a=silenceSupp:on at media or session level, or has usedtx=1 in a=fmtp."""
+    out = {}
+    for addr, port, _maps, supp in _sdp_sections(text):
+        out[(addr, port)] = out.get((addr, port), False) or supp
+    return out
+
+
+def _sdp_sections(text):
+    """[(address, port, rtpmaps, silence suppression)] per m= section; see
+    parse_sdp_media and sdp_silence_supp."""
     out, session_c, media = [], None, []
+    session_supp = False
 
     def flush():
         for m in media:
             addr = _norm_ip(m["c"] or session_c or "")
             if addr and m["port"]:
-                out.append((addr, m["port"], m["maps"]))
+                cn = any(v and v[0] == "CN" for v in m["maps"].values())
+                out.append((addr, m["port"], m["maps"], m["supp"] or cn or session_supp))
         media.clear()
 
     in_sdp = False
@@ -207,7 +267,7 @@ def parse_sdp_media(text):
         ln = ln.strip()
         if ln.startswith("v="):
             flush()
-            session_c, in_sdp = None, True
+            session_c, session_supp, in_sdp = None, False, True
         elif not in_sdp:
             continue
         elif ln.startswith("c="):
@@ -223,7 +283,14 @@ def parse_sdp_media(text):
                 port = int(parts[1].split("/")[0])
             except (IndexError, ValueError):
                 port = 0
-            media.append({"port": port, "c": None, "maps": {}})
+            media.append({"port": port, "c": None, "maps": {}, "supp": "13" in parts[3:]})
+        elif ln.lower().replace(" ", "").startswith("a=silencesupp:on"):
+            if media:
+                media[-1]["supp"] = True
+            else:
+                session_supp = True
+        elif ln.lower().startswith("a=fmtp:") and media and USEDTX.search(ln[7:]):
+            media[-1]["supp"] = True
         elif ln.lower().startswith("a=rtpmap:") and media:
             m = re.match(r"\s*(\d+)\s+([^/\s]+)/(\d+)", ln[9:])
             if m:
@@ -239,20 +306,47 @@ def sdp_rtpmaps(pcap):
     SDP media section in the capture. A type mapped to two different rates
     for one address and port is left out, so its clock rate reads as unknown
     rather than guessed."""
+    return sdp_info(pcap)[0]
+
+
+def sdp_info(pcap):
+    """(sdp_rtpmaps, {(address, port): offers silence suppression}) from one
+    pass over the capture's SDP; see sdp_silence_supp."""
     fields = ["udp.payload", "tcp.payload", "tcp.reassembled.data"]
     rows = tshark_fields(pcap, fields, display_filter="sdp", multi=set(fields))
     seen = defaultdict(lambda: defaultdict(set))
+    supps = {}
     for udp, tcp, reasm in rows:
         raw = (values(reasm) or values(tcp) or values(udp) or [""])[-1]
         try:
             text = bytes.fromhex(raw.replace(":", "")).decode("utf-8", "replace")
         except ValueError:
             continue
-        for addr, port, maps in parse_sdp_media(text):
+        for addr, port, maps, supp in _sdp_sections(text):
+            supps[(addr, port)] = supps.get((addr, port), False) or supp
             for pt, v in maps.items():
                 seen[(addr, port)][pt].add(v)
-    return {ep: {pt: next(iter(v)) for pt, v in m.items() if len(v) == 1 and None not in v}
-            for ep, m in seen.items()}
+    return ({ep: {pt: next(iter(v)) for pt, v in m.items() if len(v) == 1 and None not in v}
+             for ep, m in seen.items()}, supps)
+
+
+def _flow_key(a, aport, b, bport):
+    return frozenset({(_norm_ip(a) or a, aport), (_norm_ip(b) or b, bport)})
+
+
+def stun_flows(pcap):
+    """UDP 5-tuples, unordered, that carry STUN (RFC 8489) in the capture."""
+    fields = ["ip.src", "ip.dst", "ipv6.src", "ipv6.dst", "udp.srcport", "udp.dstport"]
+    out = set()
+    for r in tshark_fields(pcap, fields, display_filter="stun && udp", multi=RTP_MULTI):
+        src, dst = values(r[0]) or values(r[2]), values(r[1]) or values(r[3])
+        try:
+            sport, dport = int(r[4]), int(r[5])
+        except ValueError:
+            continue
+        if src and dst:
+            out.add(_flow_key(src[-1], sport, dst[-1], dport))
+    return out
 
 
 def stream_pts(pts, sdp, src, sport, dst, dport):
@@ -276,7 +370,14 @@ def parse_streams(pcap):
     if rows.incomplete:
         note_incomplete(f"{pcap}: {len(rows.incomplete)} RTP packet(s) had repeated or "
                         f"malformed fields and are not analysed")
-    return build_streams(rows, pcap, STATIC_PT, sdp_rtpmaps(pcap))
+    maps, supp = sdp_info(pcap)
+    streams = build_streams(rows, pcap, STATIC_PT, maps, supp)
+    # STUN is looked for only where the stun-turn-port mark could apply.
+    if any(p in STUN_TURN_PORTS for s in streams for p in (s["sport"], s["dport"])):
+        stun = stun_flows(pcap)
+        for s in streams:
+            s["stun"] = _flow_key(s["sip"], s["sport"], s["dip"], s["dport"]) in stun
+    return streams
 
 
 def _ts_diff(a, b):
@@ -284,7 +385,123 @@ def _ts_diff(a, b):
     return ((a - b + 2**31) % 2**32) - 2**31
 
 
-def build_streams(rows, pcap, pts, sdp=None):
+def _stall_ms(a, b, clock):
+    """Wall-clock silence in ms between consecutive arrivals a then b, each
+    (time, rtp_timestamp, ext_seq, epoch, timed). Only a sender pause is
+    discounted: the sequence advanced by exactly one, both packets are timed
+    by a known clock, and the timestamp moved forward no more than TS_LEAP_MS
+    past the arrival gap. A reset or leap of the timestamp, missing packets or
+    a source restart count in full. With no known clock and the sequence
+    continuous, a pause can't be told from a stall, so it is not counted here:
+    _silence reports it as GAP?."""
+    t0, ts0, ext0, ep0, timed0 = a
+    t1, ts1, ext1, ep1, timed1 = b
+    arr = (t1 - t0) * 1000.0
+    if ep1 == ep0 and ext1 == ext0 + 1 and timed0 and timed1:
+        if not clock:
+            return 0.0
+        step = _ts_diff(ts1, ts0) / clock * 1000.0
+        if 0 <= step and step - arr <= TS_LEAP_MS:
+            return arr - step
+    return arr
+
+
+def _silence(a, b, clock):
+    """("pause" or "unknown", arrival gap in ms) for an arrival gap of GAP_MS
+    or more between a and b (as for _stall_ms) that GAP does not count:
+    "pause" when the timestamp moved with the wall clock across it (the
+    sender went quiet), "unknown" when no known clock times it. (None, ms)
+    for any other gap: GAP counts it, or it is too short."""
+    arr = (b[0] - a[0]) * 1000.0
+    if arr < GAP_MS - EPS_MS or _stall_ms(a, b, clock) >= GAP_MS - EPS_MS:
+        return None, arr
+    return ("pause" if clock else "unknown"), arr
+
+
+def _run_ms(a, b, own, ptime):
+    """(ms of audio missing between a and b from arrival times, True) with
+    `own` a's arrival interval in seconds; no known clock times them."""
+    if own and b[4] > a[4]:
+        return max(b[4] - a[4] - own, 0.0) * 1000.0, True
+    return (b[1] - a[1] - 1) * (ptime or 0.0), True
+
+
+def _modal(steps):
+    """The most common step, the larger on a tie (a longer burst, never a
+    hidden one); None with no steps."""
+    counts = Counter(steps)
+    return max(counts, key=lambda k: (counts[k], k)) if counts else None
+
+
+def _burst_step(a, b, missing, before, after, mode, clock):
+    """Packet time in timestamp ticks of the `missing` packets between a and
+    b: the step between the two packets right after the run, else the two
+    right before it, else the stream's modal step. When the steps before and
+    after differ (a packet-time switch at the run), the step across the run
+    picks the one it fits: a's own packet plus `missing` packets of it. The
+    step across is never the measure, as it can hold talkspurt silence."""
+    if before and after and before != after and a[3] and b[3]:
+        across = _ts_diff(b[2], a[2])
+        arr = (b[4] - a[4]) * 1000.0
+        if across > 0 and across / clock * 1000.0 - arr <= TS_LEAP_MS:
+            for p in (after, before):
+                rest = across - missing * p
+                if any(abs(rest - own) <= 1 + own // 100 for own in (before, after)):
+                    return p
+    return after or before or mode
+
+
+def _longest_burst(order, clock):
+    """(longest run of consecutive missing sequence numbers, ms of audio of
+    the longest-sounding run, whether those ms came from arrival times,
+    packet time in ms or None) from [(epoch, ext_seq, rtp_timestamp, timed,
+    time)].
+
+    With a known clock a run's audio is its missing packets times the packet
+    time where it happened, over the clock rate (see _burst_step): the step
+    out of the first packet after the run (a new talkspurt's own ptime), else
+    the step into the last packet before it, else the stream's modal step.
+    The step across the run is never the measure: it holds any silence
+    before a talkspurt and the old packet time across a ptime switch. With no known clock a
+    run's audio is the arrival span across it minus the last packet's
+    arrival interval (the step into it, else out of the first packet after,
+    else the median). Packet time is the modal timestamp step between timed
+    packets one sequence number apart, over the clock rate; with no known
+    clock, the median arrival interval."""
+    by_seq = sorted(order)
+    pairs = [(a, b) for a, b in zip(by_seq, by_seq[1:], strict=False) if a[0] == b[0]]
+    into, out_of = {}, {}
+    for a, b in pairs:
+        if b[1] - a[1] != 1:
+            continue
+        if clock:
+            if a[3] and b[3] and _ts_diff(b[2], a[2]) > 0:
+                into[b[:2]] = out_of[a[:2]] = _ts_diff(b[2], a[2])
+        elif b[4] > a[4]:
+            into[b[:2]] = out_of[a[:2]] = b[4] - a[4]
+    if clock:
+        mode = _modal(into.values())
+        ptime = mode / clock * 1000.0 if mode else None
+    else:
+        mid = median(into.values()) if into else None
+        ptime = mid * 1000.0 if mid else None
+    run, best, guessed = 0, 0.0, False
+    for a, b in pairs:
+        missing = b[1] - a[1] - 1
+        if missing < 1:
+            continue
+        run = max(run, missing)
+        if clock:
+            step = _burst_step(a, b, missing, into.get(a[:2]), out_of.get(b[:2]), mode, clock)
+            ms, guess = (missing * step / clock * 1000.0 if step else 0.0), False
+        else:
+            ms, guess = _run_ms(a, b, into.get(a[:2]) or out_of.get(b[:2]) or mid, ptime)
+        if ms > best:
+            best, guessed = ms, guess
+    return run, best, guessed, ptime
+
+
+def build_streams(rows, pcap, pts, sdp=None, supp=None):
     groups = defaultdict(list)
     bad = 0
     for r in rows:
@@ -310,6 +527,10 @@ def build_streams(rows, pcap, pts, sdp=None):
         st = stream_metrics(pkts, stream_pts(pts, sdp or {}, src, sport, dst, dport))
         st.update({"sip": src, "sport": sport, "dip": dst, "dport": dport,
                    "ssrc": ssrc, "pcap": pcap})
+        # Silence suppression as the SDP for either end offers it; None, no SDP.
+        offered = [(supp or {})[ep] for ep in ((_norm_ip(src), sport), (_norm_ip(dst), dport))
+                   if ep in (supp or {})]
+        st["silence_supp"] = any(offered) if offered else None
         out.append(st)
     return out
 
@@ -322,17 +543,35 @@ def stream_metrics(pkts, pts):
     sequence numbers; a jump beyond SEQ_JUMP starts a new epoch instead of
     counting as loss. Duplicates are counted apart. Jitter is the RFC 3550
     interarrival estimate with the payload type's clock rate, or None when the
-    rate is unknown. `gap_ms` is the largest single increase in transit time
-    (a network stall); a sender pause, where the RTP timestamp advances with
-    the clock, is not a gap."""
+    rate is unknown. `gap_ms` is the longest wall-clock silence between
+    consecutive arrivals (see _stall_ms): a sender pause is discounted, a
+    timestamp reset or source restart never hides one. `pause_ms` and
+    `gap_unknown_ms` are the longest arrival gaps of GAP_MS or more that GAP
+    leaves out, a sender pause or one no known clock can time (see
+    _silence). A timestamp
+    re-anchored with the sequence continuous (see TS_LEAP_MS) resets jitter
+    tracking and is counted in `ts_resets`. Only packets of a type timed by
+    the dominant type's clock enter jitter: RFC 4733 telephone-events (their
+    timestamp stays at the event start), types with another or no known clock
+    rate are left out, though they still count for loss. `burst_pkts` is the
+    longest run of missing sequence numbers and `burst_ms` the most audio one
+    run missed, from RTP timestamps, or from arrival times with no known
+    clock (`burst_unknown`) (see _longest_burst)."""
     pt = Counter(p[3] for p in pkts).most_common(1)[0][0]
     name, clock = pts.get(pt, (f"PT{pt}", None))
-    seen, index = set(), {}
+
+    def timed(p):
+        if p == pt:
+            return True
+        other, rate = pts.get(p, (None, None))
+        return other is not None and other != "TELEPHONE-EVENT" and rate == clock
+
+    seen, index, order = set(), {}, []
     epoch, base, top, expected, dups = 0, None, None, 0, 0
-    jit = jsum = jmax = gap = max_delta = 0.0
-    nj = 0
-    prev = None
-    for t, seq, ts, _pt in pkts:
+    jit = jsum = jmax = gap = max_delta = pause = gap_unknown = 0.0
+    nj = resets = 0
+    prev = last_t = arrived = None
+    for t, seq, ts, p_type in pkts:
         if top is None:
             ext = base = top = seq
         else:
@@ -342,24 +581,42 @@ def stream_metrics(pkts, pts):
                 expected += top - base + 1
                 epoch += 1
                 ext = base = top = seq
-                prev = None        # a restarted source: no transit continuity
+                prev = last_t = None   # a restarted source: no transit continuity
             top, base = max(top, ext), min(base, ext)
         if (epoch, ext) in seen:
             dups += 1
             continue
         seen.add((epoch, ext))
         index.setdefault((seq, ts), t)
-        if prev is not None:
+        is_timed = timed(p_type)
+        order.append((epoch, ext, ts, is_timed, t))
+        here = (t, ts, ext, epoch, is_timed)
+        if arrived is not None:
+            gap = max(gap, _stall_ms(arrived, here, clock))
+            kind, ms = _silence(arrived, here, clock)
+            if kind == "pause":
+                pause = max(pause, ms)
+            elif kind == "unknown":
+                gap_unknown = max(gap_unknown, ms)
+        arrived = here
+        if last_t is not None:
+            max_delta = max(max_delta, (t - last_t) * 1000.0)
+        last_t = t
+        if not is_timed:
+            continue
+        if prev is not None and clock:
             arr_ms = (t - prev[0]) * 1000.0
-            max_delta = max(max_delta, arr_ms)
-            if clock:
-                d_ms = arr_ms - _ts_diff(ts, prev[1]) / clock * 1000.0
+            step_ms = _ts_diff(ts, prev[1]) / clock * 1000.0
+            if (step_ms < 0 and ext > prev[2]) or step_ms - arr_ms > TS_LEAP_MS:
+                resets += 1        # re-anchored timestamp: no transit continuity
+            else:
+                d_ms = arr_ms - step_ms
                 jit += (abs(d_ms) - jit) / 16
                 jsum, nj, jmax = jsum + jit, nj + 1, max(jmax, jit)
-                gap = max(gap, d_ms)
-        prev = (t, ts)
+        prev = (t, ts, ext)
     expected += top - base + 1
     received = len(seen)
+    burst, burst_ms, guessed, ptime = _longest_burst(order, clock)
     return {
         "start": pkts[0][0], "end": pkts[-1][0], "pt": name, "pt_num": pt,
         "pt_names": {pts.get(p[3], (f"PT{p[3]}", None))[0] for p in pkts},
@@ -367,6 +624,9 @@ def stream_metrics(pkts, pts):
         "dups": dups, "max_delta": max_delta,
         "mean_jitter": (jsum / nj if nj else 0.0) if clock else None,
         "max_jitter": jmax if clock else None, "gap_ms": gap, "index": index,
+        "ts_resets": resets, "burst_pkts": burst, "ptime_ms": ptime,
+        "burst_ms": burst_ms, "burst_unknown": guessed,
+        "pause_ms": pause, "gap_unknown_ms": gap_unknown,
     }
 
 
@@ -872,6 +1132,10 @@ def diagnose(c):
     worst_loss = max((loss_pct(s) for s in all_s), default=0.0)
     if worst_loss > 1.0:
         issues.append(f"PACKET-LOSS({worst_loss:.1f}%)")
+    worst = max(all_s, key=lambda s: s.get("burst_ms") or 0.0, default={})
+    burst = worst.get("burst_ms") or 0.0
+    if burst >= LOSS_BURST_MS - EPS_MS:
+        issues.append(f"LOSS-BURST{'?' if worst.get('burst_unknown') else ''}({burst:.0f}ms)")
 
     # --- jitter / inter-packet delay ---
     # Trigger on SUSTAINED jitter (mean) or EXTREME outliers (max delta).
@@ -885,10 +1149,21 @@ def diagnose(c):
     if mean_j > 20:
         issues.append(f"HIGH-JITTER(mean={mean_j:.0f}ms,max={max_j:.0f}ms)")
     gap = max((s.get("gap_ms", 0.0) for s in all_s), default=0.0)
-    if gap > 500:
+    if gap >= GAP_MS - EPS_MS:
         issues.append(f"GAP({gap:.0f}ms)")
+    # Every silence is reported: a sender pause too, the unexpected one first.
+    pauses = [(s.get("silence_supp") is False, s["pause_ms"]) for s in all_s
+              if (s.get("pause_ms") or 0.0) >= GAP_MS - EPS_MS]
+    if pauses:
+        unexpected, ms = max(pauses)
+        issues.append(f"PAUSE({ms:.0f}ms{',unexpected' if unexpected else ''})")
+    unk = max((s.get("gap_unknown_ms") or 0.0 for s in all_s), default=0.0)
+    if unk >= GAP_MS - EPS_MS:
+        issues.append(f"GAP?({unk:.0f}ms)")
     if len(known) < len(all_s):
         unsure.append("UNKNOWN(jitter:clock-rate)")
+    if any(s.get("stun") and STUN_TURN_PORTS & {s.get("sport"), s.get("dport")} for s in all_s):
+        unsure.append("UNKNOWN(stun-turn-port)")
 
     # NOTE: Audio-window-based "choppy" / "dropout" detection is intentionally
     # not implemented. Telephone conversations are half-duplex by nature — the
@@ -1043,6 +1318,7 @@ def triage_group(group_pcaps: list[Path], args: argparse.Namespace,
         max_delta = max(s["max_delta"] for s in all_s)
         known = [s["mean_jitter"] for s in all_s if s["mean_jitter"] is not None]
         jit = f"{max(known):>5.1f}" if len(known) == len(all_s) else f"{'?':>5}"
+        burst = max(s.get("burst_ms") or 0.0 for s in all_s)
         rms_o = (c["out_stats"]["rms_db"] if c["out_stats"] else 0)
         rms_i = (c["in_stats"]["rms_db"] if c["in_stats"] else 0)
 
@@ -1053,6 +1329,7 @@ def triage_group(group_pcaps: list[Path], args: argparse.Namespace,
             f"{worst_loss:>5.2f} "
             f"{max_delta:>6.1f} "
             f"{jit} "
+            f"{burst:>5.0f} "
             f"{rms_o:>5.1f} {rms_i:>5.1f}  "
             f"{verdict_str}"
         )
@@ -1137,7 +1414,7 @@ def main() -> None:
         print(f"[*] Pcaps: {', '.join(str(p) for p in args.pcaps)}", file=sys.stderr)
 
     hdr = (f"{'phone':>22} {'fv':>22} "
-           f"{'dur':>5} {'loss%':>5} {'maxΔms':>6} {'jitms':>5} "
+           f"{'dur':>5} {'loss%':>5} {'maxΔms':>6} {'jitms':>5} {'brst':>5} "
            f"{'rmsO':>5} {'rmsI':>5}  diagnoses")
 
     summary: dict[str, int] = defaultdict(int)
@@ -1192,7 +1469,8 @@ def main() -> None:
 
     print()
     print_footer(summary, "call", f"=== {n_evaluated_total} call(s) ≥{args.min_packets} "
-                 f"pkts/dir across {len(groups)} group(s) ===")
+                 f"pkts/dir across {len(groups)} group(s) ===",
+                 **FOOTER_SPLIT)
     if skipped[0]:
         print(f"  {skipped[0]} call(s) below --min-packets={args.min_packets} NOT analysed "
               f"(short or failed calls; lower --min-packets to include them)")
