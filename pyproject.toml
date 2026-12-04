@@ -1,0 +1,13 @@
+# Dev-tooling config only. The suite itself is stdlib-only with no runtime
+# pip dependencies (tshark/sox/mergecap are external system tools); ruff and
+# pytest are developer tools, not install-time requirements.
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
